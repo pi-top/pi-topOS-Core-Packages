@@ -93,10 +93,82 @@ EOF
   } # &>/dev/null
 }
 
+SSH_NEW_KEYS_DIR="/etc/ssh/.pt-os-init-new-host-keys"
+
+# fsync the SSH host keys in a directory, then the directory itself
+sync_ssh_host_keys() {
+  local dir="$1" file files=()
+  for file in "${dir}"/ssh_host_*_key "${dir}"/ssh_host_*_key.pub; do
+    [ -f "${file}" ] && files+=("${file}")
+  done
+  sync "${files[@]}" "${dir}"
+}
+
+# Creates the missing host keys sshd is configured to use, as openssh-server's postinst does
+ensure_ssh_host_keys() {
+  local configured type key
+  [ -x /usr/sbin/sshd ] || return 0
+  configured="$(sed -E -n -e 's/[[:space:]]+/ /g' -e 's/[[:space:]]+$//' \
+    -e 's/^[[:space:]]*HostKey[[:space:]=]+//Ip' /etc/ssh/sshd_config 2>/dev/null)"
+  for type in rsa ecdsa ed25519; do
+    key="/etc/ssh/ssh_host_${type}_key"
+    if [ -n "${configured}" ] && ! grep -qxF "${key}" <<<"${configured}"; then
+      continue
+    fi
+    [ -s "${key}" ] && continue
+    rm -f "${key}" "${key}.pub"
+    ssh-keygen -q -t "${type}" -N "" -f "${key}" || return
+  done
+  sync_ssh_host_keys /etc/ssh
+}
+
+# Replaces every SSH host key with a new set, so a valid set is on disk at
+# every point. On failure the old keys are kept.
+swap_ssh_host_keys() {
+  local new="${SSH_NEW_KEYS_DIR}/etc/ssh" key name names=()
+  rm -rf "${SSH_NEW_KEYS_DIR}"
+  if ! { mkdir -m 700 "${SSH_NEW_KEYS_DIR}" && mkdir -p "${new}" && ssh-keygen -A -f "${SSH_NEW_KEYS_DIR}"; }; then
+    rm -rf "${SSH_NEW_KEYS_DIR}"
+    return 1
+  fi
+
+  for key in "${new}"/ssh_host_*_key; do
+    if ! [ -s "${key}" ] || ! [ -s "${key}.pub" ]; then
+      rm -rf "${SSH_NEW_KEYS_DIR}"
+      return 1
+    fi
+    names+=("$(basename "${key}")")
+  done
+  sync_ssh_host_keys "${new}" || return 1
+
+  # Private key first: a half-swapped pair still has the old .pub, which a re-run detects
+  for name in "${names[@]}"; do
+    mv -f "${new}/${name}" "/etc/ssh/${name}" || return 1
+    mv -f "${new}/${name}.pub" "/etc/ssh/${name}.pub" || return 1
+  done
+
+  for key in /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub; do
+    [ -e "${key}" ] || continue
+    name="$(basename "${key%.pub}")"
+    [[ " ${names[*]} " == *" ${name} "* ]] || rm -f "/etc/ssh/${name}" "/etc/ssh/${name}.pub"
+  done
+  sync_ssh_host_keys /etc/ssh || return 1
+  rm -rf "${SSH_NEW_KEYS_DIR}"
+}
+
 regenerate_ssh_host_keys() {
   # Keys made while building the image would be the same on every device
-  rm -f /etc/ssh/ssh_host_*_key*
-  ssh-keygen -A
+  local file
+  if ! swap_ssh_host_keys; then
+    ensure_ssh_host_keys
+    return
+  fi
+  for file in /etc/ssh/ssh_host_*_key*; do
+    case "${file}" in
+      *_key | *_key.pub) ;;
+      *) rm -f "${file}" ;;
+    esac
+  done
 }
 
 set_next_init() {
