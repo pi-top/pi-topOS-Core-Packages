@@ -42,13 +42,19 @@ baked_key_reason() {
 }
 
 remove_empty_keys() {
-  local file key
-  for file in /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub; do
-    if [ -f "${file}" ] && [ ! -s "${file}" ]; then
-      key="${file%.pub}"
+  local key pub
+  for key in /etc/ssh/ssh_host_*_key; do
+    [ -f "${key}" ] || continue
+    if [ ! -s "${key}" ]; then
       echo "Removing empty SSH host key ${key}"
       rm -f "${key}" "${key}.pub"
+    elif [ -f "${key}.pub" ] && [ ! -s "${key}.pub" ]; then
+      echo "Rebuilding empty ${key}.pub"
+      ssh-keygen -y -f "${key}" >"${key}.pub" || rm -f "${key}" "${key}.pub"
     fi
+  done
+  for pub in /etc/ssh/ssh_host_*_key.pub; do
+    [ -f "${pub}" ] && [ ! -s "${pub}" ] && rm -f "${pub}"
   done
 }
 
@@ -71,7 +77,7 @@ main() {
     exit 1
   fi
   if systemctl is-active --quiet ssh 2>/dev/null; then
-    systemctl reload ssh || echo "Could not reload ssh: it uses the old host keys until it restarts" >&2
+    systemctl reload ssh || echo "Could not reload ssh" >&2
   fi
 }
 

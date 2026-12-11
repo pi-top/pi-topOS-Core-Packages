@@ -104,10 +104,22 @@ sync_ssh_host_keys() {
   sync "${files[@]}" "${dir}"
 }
 
-# Creates only the missing SSH host keys
+# Creates the missing host keys sshd is configured to use, as openssh-server's postinst does
 ensure_ssh_host_keys() {
+  local configured type key
   [ -x /usr/sbin/sshd ] || return 0
-  ssh-keygen -A && sync_ssh_host_keys /etc/ssh
+  configured="$(sed -E -n -e 's/[[:space:]]+/ /g' -e 's/[[:space:]]+$//' \
+    -e 's/^[[:space:]]*HostKey[[:space:]=]+//Ip' /etc/ssh/sshd_config 2>/dev/null)"
+  for type in rsa ecdsa ed25519; do
+    key="/etc/ssh/ssh_host_${type}_key"
+    if [ -n "${configured}" ] && ! grep -qxF "${key}" <<<"${configured}"; then
+      continue
+    fi
+    [ -s "${key}" ] && continue
+    rm -f "${key}" "${key}.pub"
+    ssh-keygen -q -t "${type}" -N "" -f "${key}" || return
+  done
+  sync_ssh_host_keys /etc/ssh
 }
 
 # Replaces every SSH host key with a new set, so a valid set is on disk at
