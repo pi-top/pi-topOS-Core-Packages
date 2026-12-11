@@ -5,6 +5,7 @@
 set -u
 
 KNOWN_KEYS="/usr/lib/pt-os-init/baked-ssh-host-keys"
+NEW_KEYS_DIR="/etc/ssh/.pt-os-init-new-host-keys"
 
 image_build_date() {
   local issue
@@ -38,16 +39,80 @@ baked_key_reason() {
   done
 }
 
+# fsync the host keys in a directory, then the directory itself
+sync_keys() {
+  local dir="$1" file files=()
+  for file in "${dir}"/ssh_host_*_key "${dir}"/ssh_host_*_key.pub; do
+    [ -f "${file}" ] && files+=("${file}")
+  done
+  sync "${files[@]}" "${dir}"
+}
+
+remove_empty_keys() {
+  local file key
+  for file in /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub; do
+    if [ -f "${file}" ] && [ ! -s "${file}" ]; then
+      key="${file%.pub}"
+      echo "Removing empty SSH host key ${key}"
+      rm -f "${key}" "${key}.pub"
+    fi
+  done
+}
+
+# Creates only the missing keys
+ensure_host_keys() {
+  [ -x /usr/sbin/sshd ] || return 0
+  ssh-keygen -A && sync_keys /etc/ssh
+}
+
+# Swaps in a complete new set, so a valid set is on disk at every point
+replace_keys() {
+  local new="${NEW_KEYS_DIR}/etc/ssh" key name names=()
+  mkdir -m 700 "${NEW_KEYS_DIR}" && mkdir -p "${new}" || return 1
+  ssh-keygen -A -f "${NEW_KEYS_DIR}" || return 1
+
+  for key in "${new}"/ssh_host_*_key; do
+    [ -s "${key}" ] && [ -s "${key}.pub" ] || return 1
+    names+=("$(basename "${key}")")
+  done
+  sync_keys "${new}" || return 1
+
+  # Private key first: a half-swapped pair still has the old .pub, which a re-run detects
+  for name in "${names[@]}"; do
+    mv -f "${new}/${name}" "/etc/ssh/${name}" || return 1
+    mv -f "${new}/${name}.pub" "/etc/ssh/${name}.pub" || return 1
+  done
+
+  for key in /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub; do
+    [ -e "${key}" ] || continue
+    name="$(basename "${key%.pub}")"
+    [[ " ${names[*]} " == *" ${name} "* ]] || rm -f "/etc/ssh/${name}" "/etc/ssh/${name}.pub"
+  done
+  sync_keys /etc/ssh || return 1
+  rm -rf "${NEW_KEYS_DIR}"
+}
+
 main() {
   local reason
+  command -v ssh-keygen >/dev/null || exit 0
+  rm -rf "${NEW_KEYS_DIR}"
+  remove_empty_keys
+
   reason="$(baked_key_reason)"
-  [ -n "${reason}" ] || exit 0
+  if [ -z "${reason}" ]; then
+    ensure_host_keys
+    exit
+  fi
 
   echo "Replacing the SSH host keys that came with the pi-topOS image: ${reason}"
-  rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub
-  ssh-keygen -A
+  if ! replace_keys; then
+    echo "Could not replace the SSH host keys" >&2
+    rm -rf "${NEW_KEYS_DIR}"
+    ensure_host_keys
+    exit 1
+  fi
   if systemctl is-active --quiet ssh 2>/dev/null; then
-    systemctl reload ssh || systemctl restart ssh
+    systemctl reload ssh || echo "Could not reload ssh: it uses the old host keys until it restarts" >&2
   fi
 }
 
