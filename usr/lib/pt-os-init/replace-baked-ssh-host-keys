@@ -4,6 +4,9 @@
 
 set -u
 
+# shellcheck source=usr/lib/pt-os-init/source
+source /usr/lib/pt-os-init/source
+
 KNOWN_KEYS="/usr/lib/pt-os-init/baked-ssh-host-keys"
 
 image_build_date() {
@@ -38,16 +41,43 @@ baked_key_reason() {
   done
 }
 
+remove_empty_keys() {
+  local key pub
+  for key in /etc/ssh/ssh_host_*_key; do
+    [ -f "${key}" ] || continue
+    if [ ! -s "${key}" ]; then
+      echo "Removing empty SSH host key ${key}"
+      rm -f "${key}" "${key}.pub"
+    elif [ -f "${key}.pub" ] && [ ! -s "${key}.pub" ]; then
+      echo "Rebuilding empty ${key}.pub"
+      ssh-keygen -y -f "${key}" >"${key}.pub" || rm -f "${key}" "${key}.pub"
+    fi
+  done
+  for pub in /etc/ssh/ssh_host_*_key.pub; do
+    [ -f "${pub}" ] && [ ! -s "${pub}" ] && rm -f "${pub}"
+  done
+}
+
 main() {
   local reason
+  command -v ssh-keygen >/dev/null || exit 0
+  rm -rf "${SSH_NEW_KEYS_DIR}"
+  remove_empty_keys
+
   reason="$(baked_key_reason)"
-  [ -n "${reason}" ] || exit 0
+  if [ -z "${reason}" ]; then
+    ensure_ssh_host_keys
+    exit
+  fi
 
   echo "Replacing the SSH host keys that came with the pi-topOS image: ${reason}"
-  rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub
-  ssh-keygen -A
+  if ! swap_ssh_host_keys; then
+    echo "Could not replace the SSH host keys" >&2
+    ensure_ssh_host_keys
+    exit 1
+  fi
   if systemctl is-active --quiet ssh 2>/dev/null; then
-    systemctl reload ssh || systemctl restart ssh
+    systemctl reload ssh || echo "Could not reload ssh" >&2
   fi
 }
 
